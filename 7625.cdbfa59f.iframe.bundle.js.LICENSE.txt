@@ -1,0 +1,6 @@
+/*!
+ * @gcds-core/components v1.9.0 (2026-12-22)
+ * https://design-system.canada.ca/
+ * (c) Canadian Digital Service - Service numérique canadien
+ * @license MIT
+ */
