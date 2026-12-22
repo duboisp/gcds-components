@@ -393,7 +393,7 @@ export class GcdsCard {
               <img
                 src={imgSrc}
                 alt={imgAlt ? imgAlt : ''}
-                class="gcds-card__image"
+                class="gcds-card__image__AWESOME_THIS_TEST"
               />
             )}
             {Element ? (
