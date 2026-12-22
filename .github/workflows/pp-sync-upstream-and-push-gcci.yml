@@ -1,0 +1,181 @@
+name: PP - Sync upstream and export GCDS distribution
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 8 * * 1'
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: sync-upstream-and-export
+  cancel-in-progress: false
+
+jobs:
+  sync-and-export:
+    runs-on: ubuntu-latest
+    env:
+      BOT_USERNAME: ${{ vars.BOT_USERNAME }}
+      BOT_EMAIL: ${{ vars.BOT_EMAIL }}
+      BRANCH_NAME: automation/update-gcds-distribution
+      PR_TITLE: "chore(gcds): update distribution from"
+      PR_BODY: "Updates the GCDS distribution files in jcr_root/etc/designs/canada/gcds from upstream release"
+
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app_token
+        with:
+          client-id: ${{ secrets.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            gcds-components
+            gcci-design-wetboew
+
+      - name: Check out this repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Find the latest upstream release
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/cds-snc/gcds-components.git
+          git fetch upstream --tags main
+
+          latest_tag=$(git ls-remote --tags --refs upstream '@gcds-core/components-v[0-9]*' \
+            | awk '{print $2}' | sed 's#refs/tags/##' | sort -V | tail -n 1)
+
+          if [[ -z "$latest_tag" ]]; then
+            echo 'No versioned upstream tags were found.' >&2
+            exit 1
+          fi
+
+          current_version=$(node -p "require('./package.json').version")
+          current_tag="@gcds-core/components-v${current_version#v}"
+
+          echo "Latest upstream tag: $latest_tag"
+          echo "Current repository version: $current_tag"
+          echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
+
+          newest=$(printf '%s\n%s\n' "$current_tag" "$latest_tag" | sort -V | tail -n 1)
+
+          if [[ "$newest" == "$latest_tag" && "$latest_tag" != "$current_tag" ]]; then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stop when upstream has no newer release
+        if: steps.upstream.outputs.available != 'true'
+        run: echo 'The current repository version is up to date.'
+
+      - name: Rebase main onto upstream main
+        id: rebase
+        if: steps.upstream.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "$BOT_USERNAME"
+          git config user.email "$BOT_EMAIL"
+
+          if git rebase upstream/main; then
+            git push -f origin HEAD:main
+            echo 'success=true' >> "$GITHUB_OUTPUT"
+          else
+            git rebase --abort || true
+            echo 'success=false' >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Stop after a conflicted rebase
+        if: steps.rebase.outputs.success == 'false'
+        run: exit 1
+
+      - name: Set up Node.js
+        if: steps.rebase.outputs.success == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+
+      - name: Build GCDS distribution
+        if: steps.rebase.outputs.success == 'true'
+        run: |
+          npm ci
+          npm run build:angular-output-target
+          npm run build:web
+
+      - name: Create or update downstream pull request
+        if: steps.rebase.outputs.success == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          PR_TITLE_TAG: "${{ env.PR_TITLE }} ${{ steps.upstream.outputs.tag }}"
+          PR_BODY_TAG: "${{ env.PR_BODY }} ${{ steps.upstream.outputs.tag }}."
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Configure Git to authenticate using the GitHub App token.
+          gh auth setup-git
+
+          target_dir="$RUNNER_TEMP/gcci-design-wetboew"
+          branch="${BRANCH_NAME}"
+
+          git clone \
+            "https://github.com/${{ github.repository_owner }}/gcci-design-wetboew.git" \
+            "$target_dir"
+
+          cd "$target_dir"
+
+          git fetch origin master
+          git fetch origin "$branch" || true
+          git checkout -B "$branch" origin/master
+
+          mkdir -p jcr_root/etc/designs/canada/gcds
+          rm -rf jcr_root/etc/designs/canada/gcds/*
+          cp -R "$GITHUB_WORKSPACE/packages/web/dist/gcds/." \
+            jcr_root/etc/designs/canada/gcds/
+
+          git config user.name "$BOT_USERNAME"
+          git config user.email "$BOT_EMAIL"
+
+          git add jcr_root/etc/designs/canada/gcds
+
+          if git diff --cached --quiet; then
+            echo 'The downstream distribution already matches the built files.'
+            exit 0
+          fi
+
+          git commit -m "chore(gcds): update distribution from ${UPSTREAM_TAG}"
+          git push --force-with-lease origin "$branch"
+
+          pr_number=$(gh pr list \
+            --repo ${{ github.repository_owner }}/gcci-design-wetboew \
+            --state open \
+            --head "$branch" \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [[ -n "$pr_number" ]]; then
+            gh pr edit "$pr_number" \
+              --repo ${{ github.repository_owner }}/gcci-design-wetboew \
+              --title "$PR_TITLE_TAG" \
+              --body "$PR_BODY_TAG"
+          else
+            gh pr create \
+              --repo ${{ github.repository_owner }}/gcci-design-wetboew \
+              --head "$branch" \
+              --base master \
+              --title "$PR_TITLE_TAG" \
+              --body "$PR_BODY_TAG"
+          fi
